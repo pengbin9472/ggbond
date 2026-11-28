@@ -24,7 +24,6 @@ import (
 	"github.com/pengbin9472/ggbond/internal/pkg/gemini"
 	"github.com/pengbin9472/ggbond/internal/pkg/geminicli"
 	"github.com/pengbin9472/ggbond/internal/pkg/googleapi"
-	pkghttputil "github.com/pengbin9472/ggbond/internal/pkg/httputil"
 	"github.com/pengbin9472/ggbond/internal/pkg/logger"
 	"github.com/pengbin9472/ggbond/internal/util/responseheaders"
 	"github.com/pengbin9472/ggbond/internal/util/urlvalidator"
@@ -83,10 +82,10 @@ func (s *GeminiMessagesCompatService) readUpstreamErrorBody(resp *http.Response)
 }
 
 func (s *GeminiMessagesCompatService) upstreamDrainTimeout() time.Duration {
-	if s != nil && s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-		return time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+	if s != nil && s.cfg != nil && s.cfg.Gateway.GeminiUpstreamDrainTimeout > 0 {
+		return time.Duration(s.cfg.Gateway.GeminiUpstreamDrainTimeout) * time.Second
 	}
-	return pkghttputil.DefaultUpstreamDrainTimeout
+	return config.DefaultGeminiUpstreamDrainTimeout * time.Second
 }
 
 func (s *GeminiMessagesCompatService) upstreamRequestContext(ctx context.Context) context.Context {

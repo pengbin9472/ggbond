@@ -2120,6 +2120,16 @@ func TestValidateConfigErrors(t *testing.T) {
 			wantErr: "gateway.stream_data_interval_timeout must be non-negative",
 		},
 		{
+			name:    "gateway gemini drain timeout negative",
+			mutate:  func(c *Config) { c.Gateway.GeminiUpstreamDrainTimeout = -1 },
+			wantErr: "gateway.gemini_upstream_drain_timeout",
+		},
+		{
+			name:    "gateway gemini drain timeout too large",
+			mutate:  func(c *Config) { c.Gateway.GeminiUpstreamDrainTimeout = 86401 },
+			wantErr: "gateway.gemini_upstream_drain_timeout",
+		},
+		{
 			name:    "gateway image stream keepalive range",
 			mutate:  func(c *Config) { c.Gateway.ImageStreamKeepaliveInterval = 4 },
 			wantErr: "gateway.image_stream_keepalive_interval",
@@ -2762,6 +2772,32 @@ func TestLoad_DefaultGatewayUsageRecordConfig(t *testing.T) {
 	if cfg.Gateway.UsageRecord.AutoScaleCooldownSeconds != 10 {
 		t.Fatalf("auto_scale_cooldown_seconds = %d, want 10", cfg.Gateway.UsageRecord.AutoScaleCooldownSeconds)
 	}
+}
+
+func TestLoad_GeminiUpstreamDrainTimeout(t *testing.T) {
+	t.Run("default independent of disabled stream idle timeout", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_STREAM_DATA_INTERVAL_TIMEOUT", "0")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, 3600, cfg.Gateway.GeminiUpstreamDrainTimeout)
+	})
+	t.Run("config file", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(path, []byte("gateway:\n  gemini_upstream_drain_timeout: 2400\n"), 0o600))
+		t.Setenv("CONFIG_FILE", path)
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, 2400, cfg.Gateway.GeminiUpstreamDrainTimeout)
+	})
+	t.Run("environment override", func(t *testing.T) {
+		resetViperWithJWTSecret(t)
+		t.Setenv("GATEWAY_GEMINI_UPSTREAM_DRAIN_TIMEOUT", "7200")
+		cfg, err := Load()
+		require.NoError(t, err)
+		require.Equal(t, 7200, cfg.Gateway.GeminiUpstreamDrainTimeout)
+	})
 }
 
 func TestLoad_DefaultGatewayImageStreamConfig(t *testing.T) {

@@ -4,6 +4,9 @@ package service
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -16,7 +19,10 @@ func TestGeminiUpstreamRequestContextDrainsAfterClientCancellation(t *testing.T)
 	clientCtx, cancelClient := context.WithCancel(context.Background())
 	defer cancelClient()
 	svc := &GeminiMessagesCompatService{
-		cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 1}},
+		cfg: &config.Config{Gateway: config.GatewayConfig{
+			StreamDataIntervalTimeout:  30,
+			GeminiUpstreamDrainTimeout: 1,
+		}},
 	}
 
 	requestCtx := svc.upstreamRequestContext(clientCtx)
@@ -37,6 +43,55 @@ func TestGeminiUpstreamRequestContextDrainsAfterClientCancellation(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("上游 attempt 未在配置的排水时间后取消")
 	}
+}
+
+func TestGeminiUpstreamDrainTimeoutIndependentOfStreamIdleTimeout(t *testing.T) {
+	for _, interval := range []int{0, 30, 180, 300} {
+		svc := &GeminiMessagesCompatService{cfg: &config.Config{Gateway: config.GatewayConfig{
+			StreamDataIntervalTimeout: interval,
+		}}}
+		require.Equal(t, time.Hour, svc.upstreamDrainTimeout())
+		svc.cfg.Gateway.GeminiUpstreamDrainTimeout = 7200
+		require.Equal(t, 2*time.Hour, svc.upstreamDrainTimeout())
+	}
+	require.Equal(t, time.Hour, (*GeminiMessagesCompatService)(nil).upstreamDrainTimeout())
+	require.Equal(t, time.Hour, (&GeminiMessagesCompatService{}).upstreamDrainTimeout())
+}
+
+func TestGeminiNativeNonStreamingLateUsageUsesIndependentDrainBudget(t *testing.T) {
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	defer cancelClient()
+	svc := &GeminiMessagesCompatService{cfg: &config.Config{Gateway: config.GatewayConfig{
+		StreamDataIntervalTimeout:  1,
+		GeminiUpstreamDrainTimeout: 3,
+	}}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = http.NewResponseController(w).Flush()
+		cancelClient()
+		// Arrives after the old stream-idle-derived drain budget has expired.
+		select {
+		case <-time.After(1200 * time.Millisecond):
+			_, _ = io.WriteString(w, geminiVertexAPIKeyTestResponse)
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	upstreamCtx, release := pkghttputil.NewUpstreamAttemptContext(svc.upstreamRequestContext(clientCtx), time.Second)
+	defer release()
+	req, err := http.NewRequestWithContext(upstreamCtx, http.MethodGet, srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	c, _ := newGeminiNativeTestContext(t)
+	c.Request = c.Request.WithContext(clientCtx)
+
+	usage, err := svc.handleNativeNonStreamingResponse(c, resp, false, geminiVertexAPIKeyTestAccount(""), "late-usage")
+	require.NoError(t, err)
+	require.ErrorIs(t, clientCtx.Err(), context.Canceled)
+	require.Equal(t, 10, usage.InputTokens)
+	require.Equal(t, 5, usage.OutputTokens)
 }
 
 func TestGeminiForwardNative_NonStreamingUsageSurvivesCanceledClientContext(t *testing.T) {

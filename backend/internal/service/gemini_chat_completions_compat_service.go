@@ -557,38 +557,66 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	firstChunk := true
 	finishReason := ""
 	clientDisconnect := false
+	var drainTimer *time.Timer
+	defer func() {
+		if drainTimer != nil {
+			drainTimer.Stop()
+		}
+	}()
+	markClientDisconnected := func() {
+		if clientDisconnect {
+			return
+		}
+		clientDisconnect = true
+		// A writer can fail before the request context observes cancellation.
+		// Bound the remaining read in that case too, without closing the body
+		// immediately and discarding the upstream's final cumulative usage.
+		drainTimer = time.AfterFunc(s.upstreamDrainTimeout(), func() { _ = resp.Body.Close() })
+	}
+	clientGone := func() bool {
+		if c.Request != nil && c.Request.Context().Err() != nil {
+			markClientDisconnected()
+		}
+		return clientDisconnect
+	}
 	streamResult := func() *geminiStreamResult {
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnect, finished: finishReason != ""}
 	}
 
-	writeChatChunk := func(chunk apicompat.ChatCompletionsChunk) bool {
+	writeChatChunk := func(chunk apicompat.ChatCompletionsChunk) {
+		if clientGone() {
+			return
+		}
 		sse, err := apicompat.ChatChunkToSSE(chunk)
 		if err != nil {
-			return false
+			return
 		}
 		if _, err := io.WriteString(c.Writer, sse); err != nil {
-			clientDisconnect = true
-			return true
+			markClientDisconnected()
 		}
-		return false
 	}
 
-	emitAnthropicEvent := func(evt *apicompat.AnthropicStreamEvent) bool {
+	emitAnthropicEvent := func(evt *apicompat.AnthropicStreamEvent) {
+		if clientGone() {
+			return
+		}
 		responsesEvents := apicompat.AnthropicEventToResponsesEvents(evt, anthState)
 		for _, resEvt := range responsesEvents {
 			chunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
 			for _, chunk := range chunks {
-				if disconnected := writeChatChunk(chunk); disconnected {
-					return true
+				writeChatChunk(chunk)
+				if clientDisconnect {
+					return
 				}
 			}
 		}
-		flusher.Flush()
-		return false
+		if !clientGone() {
+			flusher.Flush()
+		}
 	}
 
 	messageID := generateAnthropicMsgID()
-	if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+	emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 		Type: "message_start",
 		Message: &apicompat.AnthropicResponse{
 			ID:         messageID,
@@ -599,9 +627,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 			StopReason: nil, // JSON null
 			Usage:      apicompat.AnthropicUsage{},
 		},
-	}) {
-		return streamResult(), nil
-	}
+	})
 
 	sawToolUse := false
 	nextBlockIndex := 0
@@ -614,31 +640,29 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	var toolBoundary geminiToolCallBoundary
 	var seenToolJSON geminiTextDelta
 
-	closeOpenBlock := func() bool {
+	closeOpenBlock := func() {
 		if openBlockIndex < 0 {
-			return false
+			return
 		}
-		disconnected := emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "content_block_stop"})
+		emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "content_block_stop"})
 		openBlockIndex = -1
 		openBlockType = ""
-		return disconnected
 	}
-	closeOpenTool := func() bool {
+	closeOpenTool := func() {
 		if openToolIndex < 0 {
-			return false
+			return
 		}
-		disconnected := emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "content_block_stop"})
+		emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "content_block_stop"})
 		openToolIndex = -1
 		openToolName = ""
 		seenToolJSON.reset()
 		toolBoundary = geminiToolCallBoundary{}
-		return disconnected
 	}
 
 	reader := newBoundedSSELineReader(resp.Body, s.cfg)
 	for {
 		line, err := reader.ReadLineString()
-		if len(line) > 0 {
+		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
 				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
@@ -665,78 +689,65 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 						}
 
 						for _, part := range extractGeminiParts(geminiResp) {
+							if clientGone() {
+								break
+							}
 							if text, ok := part["text"].(string); ok && isGeminiThoughtPart(part) {
 								delta := seenThought.next(text)
 								if delta == "" {
 									continue
 								}
 								if openToolIndex >= 0 {
-									if closeOpenTool() {
-										return streamResult(), nil
-									}
+									closeOpenTool()
 								}
 								if openBlockType != "thinking" {
-									if closeOpenBlock() {
-										return streamResult(), nil
-									}
+									closeOpenBlock()
 									idx := nextBlockIndex
 									nextBlockIndex++
 									openBlockIndex = idx
 									openBlockType = "thinking"
-									if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+									emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 										Type:         "content_block_start",
 										Index:        &idx,
 										ContentBlock: &apicompat.AnthropicContentBlock{Type: "thinking"},
-									}) {
-										return streamResult(), nil
-									}
+									})
 								}
-								if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+								emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 									Type:  "content_block_delta",
 									Delta: &apicompat.AnthropicDelta{Type: "thinking_delta", Thinking: delta},
-								}) {
-									return streamResult(), nil
-								}
+								})
 								continue
 							}
 							if text, ok := part["text"].(string); ok && text != "" {
 								if openToolIndex >= 0 {
-									if closeOpenTool() {
-										return streamResult(), nil
-									}
+									closeOpenTool()
 								}
 								delta := seenText.next(text)
 								if delta == "" {
 									continue
 								}
 								if openBlockType != "text" {
-									if closeOpenBlock() {
-										return streamResult(), nil
-									}
+									closeOpenBlock()
 									idx := nextBlockIndex
 									nextBlockIndex++
 									openBlockIndex = idx
 									openBlockType = "text"
-									if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+									emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 										Type:  "content_block_start",
 										Index: &idx,
 										ContentBlock: &apicompat.AnthropicContentBlock{
 											Type: "text",
 											Text: "",
 										},
-									}) {
-										return streamResult(), nil
-									}
+									})
 								}
-								if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+								emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 									Type: "content_block_delta",
 									Delta: &apicompat.AnthropicDelta{
 										Type: "text_delta",
 										Text: delta,
 									},
-								}) {
-									return streamResult(), nil
-								}
+								})
 								continue
 							}
 
@@ -745,14 +756,10 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 								if strings.TrimSpace(name) == "" {
 									name = "tool"
 								}
-								if closeOpenBlock() {
-									return streamResult(), nil
-								}
+								closeOpenBlock()
 								argsJSONText := geminiToolCallArgsJSON(fc["args"])
 								if openToolIndex >= 0 && toolBoundary.startsNewBlock(openToolName, seenToolJSON.seen.String(), argsJSONText, fc) {
-									if closeOpenTool() {
-										return streamResult(), nil
-									}
+									closeOpenTool()
 								}
 								if openToolIndex < 0 {
 									idx := nextBlockIndex
@@ -760,7 +767,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 									openToolIndex = idx
 									openToolName = name
 									sawToolUse = true
-									if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+									emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 										Type:  "content_block_start",
 										Index: &idx,
 										ContentBlock: &apicompat.AnthropicContentBlock{
@@ -769,23 +776,19 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 											Name:  name,
 											Input: json.RawMessage(`{}`),
 										},
-									}) {
-										return streamResult(), nil
-									}
+									})
 								}
 
 								delta := seenToolJSON.next(argsJSONText)
 								toolBoundary.observe(fc)
 								if delta != "" {
-									if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+									emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 										Type: "content_block_delta",
 										Delta: &apicompat.AnthropicDelta{
 											Type:        "input_json_delta",
 											PartialJSON: delta,
 										},
-									}) {
-										return streamResult(), nil
-									}
+									})
 								}
 							}
 						}
@@ -798,7 +801,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 			break
 		}
 		if err != nil {
-			if geminiStreamAbortedWithBillableOutput(c, err, &usage) {
+			if geminiStreamAbortedWithBillableOutput(c, err, &usage) || (clientDisconnect && usage.hasObservedTokens()) {
 				logger.LegacyPrintf("service.gemini_messages_compat", "[GeminiAPI] Client disconnected during chat completions stream, billing collected usage: %v", err)
 				clientDisconnect = true
 				return streamResult(), nil
@@ -807,12 +810,8 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		}
 	}
 
-	if closeOpenBlock() {
-		return streamResult(), nil
-	}
-	if closeOpenTool() {
-		return streamResult(), nil
-	}
+	closeOpenBlock()
+	closeOpenTool()
 
 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
 	if sawToolUse {
@@ -820,7 +819,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	}
 	anthState.InputTokens = usage.InputTokens
 	anthState.CacheReadInputTokens = usage.CacheReadInputTokens
-	if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
+	emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 		Type: "message_delta",
 		Delta: &apicompat.AnthropicDelta{
 			Type:       "message_delta",
@@ -831,29 +830,26 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 			OutputTokens:         usage.OutputTokens,
 			CacheReadInputTokens: usage.CacheReadInputTokens,
 		},
-	}) {
-		return streamResult(), nil
-	}
-	if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "message_stop"}) {
-		return streamResult(), nil
-	}
+	})
+	emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "message_stop"})
 
 	for _, resEvt := range apicompat.FinalizeAnthropicResponsesStream(anthState) {
 		chunks := apicompat.ResponsesEventToChatChunks(&resEvt, ccState)
 		for _, chunk := range chunks {
-			if disconnected := writeChatChunk(chunk); disconnected {
-				return streamResult(), nil
-			}
+			writeChatChunk(chunk)
 		}
 	}
 	for _, chunk := range apicompat.FinalizeResponsesChatStream(ccState) {
-		if disconnected := writeChatChunk(chunk); disconnected {
-			return streamResult(), nil
-		}
+		writeChatChunk(chunk)
 	}
 
-	_, _ = io.WriteString(c.Writer, "data: [DONE]\n\n")
-	flusher.Flush()
+	if !clientGone() {
+		if _, err := io.WriteString(c.Writer, "data: [DONE]\n\n"); err != nil {
+			markClientDisconnected()
+		} else {
+			flusher.Flush()
+		}
+	}
 
 	return streamResult(), nil
 }

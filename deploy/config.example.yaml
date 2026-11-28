@@ -526,6 +526,11 @@ gateway:
   # Stream data interval timeout (seconds), 0=disable
   # 流数据间隔超时（秒），0=禁用
   stream_data_interval_timeout: 180
+  # Total Gemini billing-read budget after client disconnect (seconds); 0=default 3600, maximum 86400.
+  # Gemini 客户端断开后继续读取上游最终 usage 的总时限（秒）；0=默认3600，最大86400。
+  # Independent of stream_data_interval_timeout and response_header_timeout; incoming pings do not reset it.
+  # 独立于流数据间隔及响应头超时；上游心跳不会延长此窗口，超时后仍可能需要对账。
+  gemini_upstream_drain_timeout: 3600
   # Stream keepalive interval (seconds), 0=disable
   # 流式 keepalive 间隔（秒），包含 Responses 等待上游响应头阶段；0=禁用
   stream_keepalive_interval: 10
