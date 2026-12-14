@@ -26,6 +26,7 @@ func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, request
 // writeOpenAIJSONError preserves HTTP error responses until a heartbeat commits
 // SSE. After that point Responses requires a terminal event instead of raw JSON.
 func writeOpenAIJSONError(c *gin.Context, statusCode int, payload gin.H) {
+	MarkResponseCommitted(c)
 	if !StopOpenAICompactSSEKeepaliveCommitted(c) {
 		c.JSON(statusCode, payload)
 		return

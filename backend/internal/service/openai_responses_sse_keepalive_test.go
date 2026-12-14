@@ -136,7 +136,7 @@ func TestOpenAIResponsesHeaderKeepalivePreservesNonStreamingAndFastErrors(t *tes
 			}
 			resp, err := svc.doOpenAIResponsesUpstream(c, c.Request, "", &Account{ID: 1}, tc.stream)
 			require.NoError(t, err)
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			writeOpenAIJSONError(c, http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid input"}})
 			require.Equal(t, http.StatusBadRequest, recorder.status)
 			body, _ := recorder.snapshot()
@@ -151,7 +151,9 @@ func TestOpenAIResponsesKeepaliveRestartsPreserveFailoverAccounting(t *testing.T
 	for range 3 {
 		stop := startOpenAISSEKeepalive(c, time.Hour)
 		value, _ := c.Get(openAICompactSSEKeepaliveKey)
-		require.True(t, value.(*openAICompactSSEKeepalive).beat())
+		keepalive, ok := value.(*openAICompactSSEKeepalive)
+		require.True(t, ok)
+		require.True(t, keepalive.beat())
 		stop()
 		require.Same(t, originalWriter, c.Writer)
 		require.True(t, StopOpenAICompactSSEKeepaliveCommitted(c))
@@ -173,7 +175,9 @@ func TestOpenAIResponsesKeepaliveReusesActiveCompactWriter(t *testing.T) {
 	stopInner()
 	require.Same(t, originalWrapper, c.Writer)
 	value, _ := c.Get(openAICompactSSEKeepaliveKey)
-	require.True(t, value.(*openAICompactSSEKeepalive).beat(), "inner stop must leave outer heartbeat running")
+	keepalive, ok := value.(*openAICompactSSEKeepalive)
+	require.True(t, ok)
+	require.True(t, keepalive.beat(), "inner stop must leave outer heartbeat running")
 	require.True(t, StopOpenAICompactSSEKeepaliveCommitted(c))
 	require.Contains(t, recorder.Body.String(), ": keepalive\n\n")
 }
@@ -235,7 +239,9 @@ func TestOpenAIResponsesHeaderKeepaliveDoesNotResetFirstOutputTimeout(t *testing
 	stop := startOpenAISSEKeepalive(c, time.Hour)
 	defer stop()
 	value, _ := c.Get(openAICompactSSEKeepaliveKey)
-	require.True(t, value.(*openAICompactSSEKeepalive).beat())
+	keepalive, ok := value.(*openAICompactSSEKeepalive)
+	require.True(t, ok)
+	require.True(t, keepalive.beat())
 	svc := &OpenAIGatewayService{
 		cfg: &config.Config{Gateway: config.GatewayConfig{
 			OpenAIFirstOutputTimeoutSeconds: 1, StreamKeepaliveInterval: 1, MaxLineSize: defaultMaxLineSize,
