@@ -813,9 +813,18 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	ApplyForwardImageBillingResolution(result)
 	logServiceTierBillingDowngrade("service.gateway", account, result.RequestID, ApplyForwardServiceTierBillingResolution(result))
 
-	// Anthropic API Key 渠道按上游实际 usage 计费；重试或换号不代表缓存命中。
-	// 其他账号保留原有粘性会话补偿策略。
-	if input.ForceCacheBilling &&
+	// Gemini 和 Anthropic API Key 按上游实际 usage 计费；重试或换号不代表缓存命中。
+	// Antigravity 也可能提供 Gemini 模型，需要按实际模型识别，保留其他模型原有策略。
+	geminiUsage := quotaPlatform == PlatformGemini || PlatformFromAPIKey(apiKey) == PlatformGemini || account.Platform == PlatformGemini
+	if !geminiUsage && account.Platform == PlatformAntigravity {
+		model := result.UpstreamModel
+		if model == "" {
+			model = result.Model
+		}
+		platform, _ := DetectModelPlatform(model)
+		geminiUsage = platform == PlatformGemini
+	}
+	if input.ForceCacheBilling && !geminiUsage &&
 		(account.Platform != PlatformAnthropic || account.Type != AccountTypeAPIKey) &&
 		result.Usage.InputTokens > 0 {
 		logger.LegacyPrintf("service.gateway", "force_cache_billing: %d input_tokens → cache_read_input_tokens (account=%d)",

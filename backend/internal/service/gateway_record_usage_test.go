@@ -99,6 +99,73 @@ func TestGatewayServiceRecordUsage_AnthropicAPIKeyPreservesUpstreamUsage(t *test
 	}
 }
 
+// 换号补偿不能把 Gemini 上游普通输入变成缓存；其他模型保留原有策略。
+func TestGatewayServiceRecordUsage_GeminiPreservesUpstreamUsage(t *testing.T) {
+	cases := []struct {
+		name, groupPlatform, accountPlatform, accountType, quotaPlatform, model, upstreamModel string
+		preserve                                                                               bool
+	}{
+		{"gemini api key", PlatformGemini, PlatformGemini, AccountTypeAPIKey, "", "gemini-3.8-flash", "", true},
+		{"gemini group antigravity account", PlatformGemini, PlatformAntigravity, AccountTypeOAuth, "", "gemini-3.8-flash", "", true},
+		{"composite gemini account", PlatformComposite, PlatformGemini, AccountTypeAPIKey, "", "gemini-3.8-flash", "", true},
+		{"composite resolved gemini", PlatformComposite, PlatformAntigravity, AccountTypeOAuth, PlatformGemini, "alias", "", true},
+		{"antigravity gemini model", PlatformAntigravity, PlatformAntigravity, AccountTypeOAuth, "", "gemini-3.8-flash", "", true},
+		{"antigravity mapped gemini model", PlatformAntigravity, PlatformAntigravity, AccountTypeOAuth, "", "alias", "gemini-3.8-flash", true},
+		{"antigravity claude unaffected", PlatformAntigravity, PlatformAntigravity, AccountTypeOAuth, "", "claude-sonnet-4", "", false},
+		{"anthropic oauth unaffected", PlatformAnthropic, PlatformAnthropic, AccountTypeOAuth, "", "claude-sonnet-4", "", false},
+	}
+	for _, tc := range cases {
+		for _, stream := range []bool{false, true} {
+			for _, cacheRead := range []int{0, 100} {
+				t.Run(fmt.Sprintf("%s/stream=%t/cache=%d", tc.name, stream, cacheRead), func(t *testing.T) {
+					var baseline *UsageLog
+					for _, force := range []bool{false, true} {
+						usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+						userRepo := &openAIRecordUsageUserRepoStub{}
+						svc := newGatewayRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{})
+						price := &LiteLLMModelPricing{InputCostPerToken: 2e-6, OutputCostPerToken: 8e-6, CacheReadInputTokenCost: 0.2e-6}
+						svc.billingService = NewBillingService(svc.cfg, &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+							"gemini-3.8-flash": price, "claude-sonnet-4": price, "alias": price,
+						}})
+						svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+						group := &Group{ID: 28, Platform: tc.groupPlatform, RateMultiplier: 1}
+						usage := ClaudeUsage{InputTokens: 1000, OutputTokens: 100, CacheReadInputTokens: cacheRead}
+						result := &ForwardResult{RequestID: "gemini-usage", Model: tc.model, UpstreamModel: tc.upstreamModel, Usage: usage, Stream: stream, Duration: time.Second}
+						err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+							Result: result, APIKey: &APIKey{ID: 501, GroupID: &group.ID, Group: group}, User: &User{ID: 601},
+							Account: &Account{ID: 701, Platform: tc.accountPlatform, Type: tc.accountType}, QuotaPlatform: tc.quotaPlatform, ForceCacheBilling: force,
+						})
+						require.NoError(t, err)
+						require.Equal(t, 1, usageRepo.calls)
+						require.Equal(t, 1, userRepo.deductCalls)
+						log := usageRepo.lastLog
+						if !force || tc.preserve {
+							require.Equal(t, usage, result.Usage)
+							require.Equal(t, 1000, log.InputTokens)
+							require.Equal(t, cacheRead, log.CacheReadTokens)
+							require.InDelta(t, 1000*2e-6+100*8e-6+float64(cacheRead)*0.2e-6, log.TotalCost, 1e-12)
+						} else {
+							require.Equal(t, 0, result.Usage.InputTokens)
+							require.Equal(t, 1000+cacheRead, result.Usage.CacheReadInputTokens)
+							require.Equal(t, 0, log.InputTokens)
+							require.Equal(t, 1000+cacheRead, log.CacheReadTokens)
+							require.InDelta(t, 100*8e-6+float64(1000+cacheRead)*0.2e-6, log.TotalCost, 1e-12)
+						}
+						require.Equal(t, 100, log.OutputTokens)
+						require.InDelta(t, log.ActualCost, userRepo.lastAmount, 1e-12)
+						if baseline == nil {
+							baseline = log
+						} else if tc.preserve {
+							require.InDelta(t, baseline.TotalCost, log.TotalCost, 1e-12)
+							require.InDelta(t, baseline.ActualCost, log.ActualCost, 1e-12)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 type openAIRecordUsageBestEffortLogRepoStub struct {
 	UsageLogRepository
 
