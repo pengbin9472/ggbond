@@ -99,13 +99,15 @@ func TestGatewayServiceRecordUsage_AnthropicAPIKeyPreservesUpstreamUsage(t *test
 	}
 }
 
-// 换号补偿不能把 Gemini 上游普通输入变成缓存；其他模型保留原有策略。
+// 换号补偿不能把 Gemini 或 OpenAI 上游普通输入变成缓存；其他模型保留原有策略。
 func TestGatewayServiceRecordUsage_GeminiPreservesUpstreamUsage(t *testing.T) {
 	cases := []struct {
 		name, groupPlatform, accountPlatform, accountType, quotaPlatform, model, upstreamModel string
 		preserve                                                                               bool
 	}{
 		{"gemini api key", PlatformGemini, PlatformGemini, AccountTypeAPIKey, "", "gemini-3.8-flash", "", true},
+		{"openai api key", PlatformOpenAI, PlatformOpenAI, AccountTypeAPIKey, "", "openai-custom", "", true},
+		{"openai oauth", PlatformOpenAI, PlatformOpenAI, AccountTypeOAuth, "", "openai-custom", "", true},
 		{"gemini group antigravity account", PlatformGemini, PlatformAntigravity, AccountTypeOAuth, "", "gemini-3.8-flash", "", true},
 		{"composite gemini account", PlatformComposite, PlatformGemini, AccountTypeAPIKey, "", "gemini-3.8-flash", "", true},
 		{"composite resolved gemini", PlatformComposite, PlatformAntigravity, AccountTypeOAuth, PlatformGemini, "alias", "", true},
@@ -125,7 +127,7 @@ func TestGatewayServiceRecordUsage_GeminiPreservesUpstreamUsage(t *testing.T) {
 						svc := newGatewayRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{})
 						price := &LiteLLMModelPricing{InputCostPerToken: 2e-6, OutputCostPerToken: 8e-6, CacheReadInputTokenCost: 0.2e-6}
 						svc.billingService = NewBillingService(svc.cfg, &PricingService{pricingData: map[string]*LiteLLMModelPricing{
-							"gemini-3.8-flash": price, "claude-sonnet-4": price, "alias": price,
+							"gemini-3.8-flash": price, "claude-sonnet-4": price, "alias": price, "openai-custom": price,
 						}})
 						svc.resolver = NewModelPricingResolver(nil, svc.billingService)
 						group := &Group{ID: 28, Platform: tc.groupPlatform, RateMultiplier: 1}
