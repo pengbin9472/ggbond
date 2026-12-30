@@ -87,7 +87,7 @@ func TestGeminiNativeNonStreamingLateUsageUsesIndependentDrainBudget(t *testing.
 	c, _ := newGeminiNativeTestContext(t)
 	c.Request = c.Request.WithContext(clientCtx)
 
-	usage, err := svc.handleNativeNonStreamingResponse(c, resp, false, geminiVertexAPIKeyTestAccount(""), "late-usage")
+	usage, err := svc.handleNativeNonStreamingResponse(c, resp, false, geminiVertexAPIKeyTestAccount(""), "late-usage", nil)
 	require.NoError(t, err)
 	require.ErrorIs(t, clientCtx.Err(), context.Canceled)
 	require.Equal(t, 10, usage.InputTokens)

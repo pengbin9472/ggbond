@@ -10,6 +10,7 @@ User=ggbond
 Group=ggbond
 WorkingDirectory=/opt/ggbond
 ExecStart=/opt/ggbond/ggbond
+ExecReload=/bin/kill -USR2 $MAINPID
 Restart=always
 RestartSec=5
 StandardOutput=journal
